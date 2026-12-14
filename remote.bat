@@ -25,96 +25,126 @@ if ($pubKey -match "REPLACE_WITH_YOUR_PUBLIC_KEY") {
     exit 1
 }
 
-$adminAuth = "C:\ProgramData\ssh\administrators_authorized_keys"
-$userSshDir = Join-Path $env:USERPROFILE ".ssh"
-$userAuth = Join-Path $userSshDir "authorized_keys"
+function Get-FreePort {
+    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $l.Start()
+    $p = $l.LocalEndpoint.Port
+    $l.Stop()
+    return $p
+}
+
+$workDir = Join-Path $env:TEMP "ssh_support_tmp"
+$zipPath = Join-Path $env:TEMP "openssh_portable.zip"
 $logOut = Join-Path $env:TEMP "pinggy_out.log"
 $logErr = Join-Path $env:TEMP "pinggy_err.log"
 $khFile = Join-Path $env:TEMP "pinggy_kh"
 $askBat = Join-Path $env:TEMP "pinggy_ask.bat"
-$portableDir = Join-Path $env:TEMP "openssh_portable"
-$zipPath = Join-Path $env:TEMP "openssh_portable.zip"
 $proc = $null
 $sshdProc = $null
-$usePortable = $false
-$sshPort = 22
-$sshClient = "ssh.exe"
 
 try {
-    Write-Host "[1/3] Проверка и запуск OpenSSH Server..." -ForegroundColor Cyan
-    try {
-        $cap = Get-WindowsCapability -Online -ErrorAction Stop | Where-Object { $_.Name -like "OpenSSH.Server*" }
-        if (-not $cap -or $cap.State -ne "Installed") {
-            Write-Host "Устанавливаю OpenSSH.Server (может занять 15-30 сек)..."
-            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
+    Remove-Item $workDir, $zipPath, $logOut, $logErr, $khFile, $askBat -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+    Write-Host "[1/3] Поиск и подготовка изолированного OpenSSH..." -ForegroundColor Cyan
+    $sysDir = Join-Path $env:SystemRoot "System32\OpenSSH"
+    $sshdExe = Join-Path $sysDir "sshd.exe"
+    $sshClient = Join-Path $sysDir "ssh.exe"
+    $keygenExe = Join-Path $sysDir "ssh-keygen.exe"
+    $sftpExe = Join-Path $sysDir "sftp-server.exe"
+
+    if (-not (Test-Path $sshdExe) -or -not (Test-Path $sftpExe) -or -not (Test-Path $sshClient) -or -not (Test-Path $keygenExe)) {
+        try {
+            $cap = Get-WindowsCapability -Online -ErrorAction Stop | Where-Object { $_.Name -like "OpenSSH.Server*" }
+            if (-not $cap -or $cap.State -ne "Installed") {
+                Write-Host "Устанавливаю OpenSSH.Server (может занять 15-30 сек)..."
+                Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction Stop | Out-Null
+            }
+        } catch {
         }
-        Set-Service -Name sshd -StartupType Manual -ErrorAction Stop
-        Start-Service sshd -ErrorAction Stop
-    } catch {
-        $usePortable = $true
-        $sshPort = 2222
+    }
+
+    if (-not (Test-Path $sshdExe) -or -not (Test-Path $sftpExe) -or -not (Test-Path $sshClient) -or -not (Test-Path $keygenExe)) {
         Write-Host "Системный OpenSSH недоступен, качаю портативный OpenSSH (~5 МБ)..." -ForegroundColor Yellow
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $url = "https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip"
         Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing -ErrorAction Stop
-        Remove-Item $portableDir -Recurse -Force -ErrorAction SilentlyContinue
+        $portableDir = Join-Path $workDir "bin"
         Expand-Archive -Path $zipPath -DestinationPath $portableDir -Force -ErrorAction Stop
         $sshdExe = (Get-ChildItem -Path $portableDir -Filter "sshd.exe" -Recurse | Select-Object -First 1).FullName
         $binDir = Split-Path $sshdExe -Parent
         $sshClient = Join-Path $binDir "ssh.exe"
         $keygenExe = Join-Path $binDir "ssh-keygen.exe"
         $sftpExe = Join-Path $binDir "sftp-server.exe"
-        $hostKey = Join-Path $portableDir "ssh_host_ed25519_key"
-        $portableAuth = Join-Path $portableDir "authorized_keys"
-        $sshdCfg = Join-Path $portableDir "sshd_config"
-
-        Start-Process -FilePath $keygenExe -ArgumentList "-t ed25519 -f `"$hostKey`" -N `"`"`"" -Wait -WindowStyle Hidden
-        Set-Content -Path $portableAuth -Value $pubKey -Encoding ASCII
-        $cfgLines = @(
-            "Port $sshPort"
-            "ListenAddress 127.0.0.1"
-            "HostKey $hostKey"
-            "AuthorizedKeysFile $portableAuth"
-            "PubkeyAuthentication yes"
-            "PasswordAuthentication no"
-            "StrictModes no"
-            "Subsystem sftp `"$sftpExe`""
-        )
-        Set-Content -Path $sshdCfg -Value $cfgLines -Encoding ASCII
-        $sshdProc = Start-Process -FilePath $sshdExe -ArgumentList "-f `"$sshdCfg`" -D" -WindowStyle Hidden -PassThru
     }
 
-    Write-Host "[2/3] Настройка временного ключа доступа..." -ForegroundColor Cyan
-    if (-not $usePortable) {
-        New-Item -ItemType Directory -Force -Path "C:\ProgramData\ssh" | Out-Null
-        $curAdmin = if (Test-Path $adminAuth) { Get-Content $adminAuth -ErrorAction SilentlyContinue } else { @() }
-        if ($curAdmin -notcontains $pubKey) {
-            Add-Content -Path $adminAuth -Value $pubKey
-        }
-        icacls $adminAuth /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" | Out-Null
+    Write-Host "[2/3] Запуск защищённого SSH-сервера (только по ключу)..." -ForegroundColor Cyan
+    $sshPort = Get-FreePort
+    $uiPort = Get-FreePort
+    $hostKey = Join-Path $workDir "ssh_host_ed25519_key"
+    $authFile = Join-Path $workDir "authorized_keys"
+    $sshdCfg = Join-Path $workDir "sshd_config"
 
-        New-Item -ItemType Directory -Force -Path $userSshDir | Out-Null
-        $curUser = if (Test-Path $userAuth) { Get-Content $userAuth -ErrorAction SilentlyContinue } else { @() }
-        if ($curUser -notcontains $pubKey) {
-            Add-Content -Path $userAuth -Value $pubKey
+    $kgArgs = '-q -t ed25519 -f "' + $hostKey + '" -N ""'
+    $kgProc = Start-Process -FilePath $keygenExe -ArgumentList $kgArgs -Wait -WindowStyle Hidden -PassThru
+    if ($kgProc.ExitCode -ne 0 -or -not (Test-Path $hostKey)) {
+        throw "Не удалось сгенерировать временный ключ хоста sshd."
+    }
+
+    Set-Content -Path $authFile -Value $pubKey.Trim() -Encoding ASCII
+    $safeUser = $env:USERNAME -replace ' ', '?'
+    $cfgLines = @(
+        "Port $sshPort"
+        "ListenAddress 127.0.0.1"
+        "AddressFamily inet"
+        "HostKey $hostKey"
+        "AuthorizedKeysFile $authFile"
+        "PubkeyAuthentication yes"
+        "AuthenticationMethods publickey"
+        "PasswordAuthentication no"
+        "KbdInteractiveAuthentication no"
+        "PermitEmptyPasswords no"
+        "AllowUsers $safeUser"
+        "MaxAuthTries 2"
+        "LoginGraceTime 20"
+        "StrictModes no"
+        "Subsystem sftp `"$sftpExe`""
+    )
+    Set-Content -Path $sshdCfg -Value $cfgLines -Encoding ASCII
+
+    $sshdProc = Start-Process -FilePath $sshdExe -ArgumentList "-f `"$sshdCfg`" -D" -WindowStyle Hidden -PassThru
+    $sshdReady = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        if ($sshdProc.HasExited) { break }
+        try {
+            $tcp = [System.Net.Sockets.TcpClient]::new()
+            $tcp.Connect("127.0.0.1", $sshPort)
+            $tcp.Close()
+            $sshdReady = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 100
         }
+    }
+    if (-not $sshdReady) {
+        $testOut = & $sshdExe -t -f $sshdCfg 2>&1 | Out-String
+        throw "Не удалось запустить изолированный sshd на 127.0.0.1:${sshPort}.`n$testOut"
     }
 
     Write-Host "[3/3] Поднимаю защищённый туннель..." -ForegroundColor Cyan
-    Remove-Item $logOut, $logErr -Force -ErrorAction SilentlyContinue
     Set-Content -Path $askBat -Value "@echo." -Encoding ASCII
     $env:DISPLAY = "dummy:0"
     $env:SSH_ASKPASS = $askBat
     $env:SSH_ASKPASS_REQUIRE = "force"
 
-    $sshArgs = "-p 443 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$khFile`" -o PubkeyAuthentication=no -o ServerAliveInterval=30 -R0:localhost:$sshPort -L 14300:localhost:4300 tcp@a.pinggy.io"
+    $sshArgs = "-p 443 -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=`"$khFile`" -o PubkeyAuthentication=no -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R0:127.0.0.1:$sshPort -L 127.0.0.1:${uiPort}:localhost:4300 tcp@a.pinggy.io"
     $proc = Start-Process -FilePath $sshClient -ArgumentList $sshArgs -RedirectStandardOutput $logOut -RedirectStandardError $logErr -WindowStyle Hidden -PassThru
 
     $tunnelUrl = $null
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
         try {
-            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:14300/urls" -TimeoutSec 1 -ErrorAction Stop
+            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$uiPort/urls" -TimeoutSec 1 -ErrorAction Stop
             if ($resp.urls -and $resp.urls[0] -match 'tcp://([a-zA-Z0-9\.\-]+):(\d+)') {
                 $tunnelHost = $Matches[1]
                 $tunnelPort = $Matches[2]
@@ -141,12 +171,13 @@ try {
         Write-Host " Имя пользователя: $($env:USERNAME)" -ForegroundColor Yellow
     }
     Write-Host ""
+    Write-Host " Вход по паролю отключён. Доступ только по SSH-ключу." -ForegroundColor DarkGreen
     Write-Host "============================================================" -ForegroundColor Green
     Write-Host ""
     Write-Host "Закройте терминал или нажмите два раза Esc, чтобы оборвать соединение и удалить доступ." -ForegroundColor Gray
 
     $escCount = 0
-    while (-not $proc.HasExited) {
+    while (-not $proc.HasExited -and -not $sshdProc.HasExited) {
         if ($Host.UI.RawUI.KeyAvailable) {
             $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
             if ($key.VirtualKeyCode -eq 27) {
@@ -170,24 +201,9 @@ try {
     Write-Host ""
     Write-Host "Обрываю соединение и удаляю временный доступ..." -ForegroundColor Cyan
     if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-
-    if ($usePortable) {
-        if ($sshdProc -and -not $sshdProc.HasExited) { Stop-Process -Id $sshdProc.Id -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Milliseconds 300
-        Remove-Item $portableDir, $zipPath -Recurse -Force -ErrorAction SilentlyContinue
-    } else {
-        if (Test-Path $adminAuth) {
-            $filtered = Get-Content $adminAuth -ErrorAction SilentlyContinue | Where-Object { $_ -ne $pubKey }
-            if ($filtered) { Set-Content $adminAuth $filtered } else { Remove-Item $adminAuth -Force -ErrorAction SilentlyContinue }
-        }
-        if (Test-Path $userAuth) {
-            $filtered = Get-Content $userAuth -ErrorAction SilentlyContinue | Where-Object { $_ -ne $pubKey }
-            if ($filtered) { Set-Content $userAuth $filtered } else { Remove-Item $userAuth -Force -ErrorAction SilentlyContinue }
-        }
-        Stop-Service sshd -ErrorAction SilentlyContinue
-    }
-
-    Remove-Item $logOut, $logErr, $khFile, $askBat -Force -ErrorAction SilentlyContinue
-    Write-Host "Готово! Соединение разорвано, ключ удалён, SSH остановлен." -ForegroundColor Green
+    if ($sshdProc -and -not $sshdProc.HasExited) { Stop-Process -Id $sshdProc.Id -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 300
+    Remove-Item $workDir, $zipPath, $logOut, $logErr, $khFile, $askBat -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Готово! Соединение разорвано, временный SSH-сервер и ключи удалены." -ForegroundColor Green
     Start-Sleep -Seconds 2
 }
